@@ -5,6 +5,34 @@ All notable changes to Subconscious Code are documented here. This project uses
 
 ## [Unreleased]
 
+### Added
+
+- MCP server support. Configure servers in the `mcpServers` settings block
+  (the Claude Code shape) or with `--mcp-config`; stdio and streamable HTTP
+  servers are supported. Their tools appear as `mcp__<server>__<tool>` and
+  follow the permission rules; a headless `-p` run needs an allow rule such
+  as `mcp__<server>`. Project-level servers start only for trusted projects
+  (`--trust-project-mcp` or `trustedMcpProjects`). Servers get a minimal
+  environment, run outside the `Bash` sandbox, and are stopped with their
+  whole process tree at exit. `/mcp` lists each server's state and tools.
+  See `docs/CONFIGURATION.md`.
+
+### Changed
+
+- Headless `-p` runs now save their session to `~/.sc/sessions` like the
+  interactive UI, so `marathon -p "next message" --continue` (or
+  `--resume <path>`) continues the conversation. A resumed run appends to the
+  file it resumed. A run that records no turn leaves no file.
+- A resumed headless run's `--benchmark-report` and `--benchmark-trajectory`
+  now cover only that run's turns, tokens and cost. Before, they included the
+  whole resumed session, so a multi-step benchmark counted earlier steps again.
+- The completion review is now its own flag, `--completion-review` (or
+  `SC_COMPLETION_REVIEW=1`). After the first stop that follows tool work, it
+  injects one completion-audit note and lets the agent continue. Before, it
+  turned on whenever `--benchmark-report` or `--benchmark-trajectory` was
+  given. Benchmark runs no longer get the review unless they pass
+  `--completion-review`, so by default they run as interactive users do.
+
 ## [0.1.6] - 2026-09-09
 
 ### Changed
