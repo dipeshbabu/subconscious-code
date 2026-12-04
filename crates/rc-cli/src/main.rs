@@ -18,6 +18,7 @@
 //! accordingly for a very large context until those clones are removed.
 
 mod doctor;
+mod mcp;
 mod resource_scope;
 mod update;
 
@@ -38,7 +39,7 @@ use rc_proto::{ChatClient, DlrMode, ProtoError, RetryOpts};
 use rc_tools::{Append, Bash, Edit, Glob, Grep, GrepMany, List, Read, ReadMany, Write};
 use serde_json::Value;
 use std::io::{IsTerminal, Write as IoWrite};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,6 +70,17 @@ struct Cli {
     /// Includes user-visible messages and tool activity, but omits hidden reasoning.
     #[arg(long, value_name = "PATH", requires = "print")]
     benchmark_trajectory: Option<PathBuf>,
+
+    /// After the first stop that follows tool work, inject one completion-audit
+    /// note and let the agent continue. Off by default, as interactive users
+    /// run it; also settable via SC_COMPLETION_REVIEW=1.
+    #[arg(
+        long,
+        env = "SC_COMPLETION_REVIEW",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    completion_review: bool,
 
     /// Override the model for this invocation.
     #[arg(long, env = "SC_MODEL")]
@@ -121,6 +133,22 @@ struct Cli {
     /// SC_SANDBOX_NET=1. Implies --sandbox.
     #[arg(long = "sandbox-net")]
     sandbox_net: bool,
+
+    /// Load MCP servers from a JSON file or inline JSON holding
+    /// `{"mcpServers": {...}}` (the Claude Code shape). Repeatable; layers
+    /// over the settings `mcpServers` block, later entries winning.
+    #[arg(long = "mcp-config", value_name = "FILE_OR_JSON")]
+    mcp_config: Vec<String>,
+
+    /// Use only the servers from `--mcp-config`, ignoring settings files.
+    #[arg(long = "strict-mcp-config", requires = "mcp_config")]
+    strict_mcp_config: bool,
+
+    /// Start the MCP servers in this project's `.sc/settings.json`. Without
+    /// it, project servers start only if `trustedMcpProjects` in
+    /// ~/.sc/settings.json lists this directory.
+    #[arg(long = "trust-project-mcp")]
+    trust_project_mcp: bool,
 
     /// Verify the endpoint before trusting it: config, non-streaming, streaming,
     /// and tool-call support. Exits non-zero if a check fails. Run as
@@ -182,7 +210,7 @@ async fn run(cli: Cli) -> Result<()> {
         return update::run(*json).await;
     }
 
-    let benchmark_mode = cli.benchmark_report.is_some() || cli.benchmark_trajectory.is_some();
+    let completion_review = cli.completion_review;
     let mut settings = Settings::load(&std::env::current_dir()?);
     let model_override = cli.model.clone();
     let base_url_override = cli.base_url.clone();
@@ -285,7 +313,22 @@ async fn run(cli: Cli) -> Result<()> {
     // cap; a settings file or SC_* env var can tune every limit. Each tool is
     // told its own cap so the schema it advertises matches what it enforces.
     let caps = settings.context;
-    let tools = Arc::new(ToolRegistry::new(vec![
+    // MCP servers connect before the registry is built so the tool set is
+    // fixed for the whole session (see rc-mcp).
+    let mcp_hub = mcp::connect(mcp::collect(mcp::Sources {
+        user: &settings.mcp_servers,
+        project: &settings.project_mcp_servers,
+        project_trusted: settings.project_mcp_trusted || cli.trust_project_mcp,
+        mcp_configs: &cli.mcp_config,
+        strict: cli.strict_mcp_config,
+    })?)
+    .await;
+    mcp::stop_on_signal(mcp_hub.clone(), cli.print.is_none());
+    let mcp_report: rc_tui::McpReport = {
+        let hub = mcp_hub.clone();
+        Arc::new(move || hub.report_lines())
+    };
+    let builtin_tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(Read::with_limits(
             caps.read_default_limit,
             caps.read_max_line_chars,
@@ -306,7 +349,10 @@ async fn run(cli: Cli) -> Result<()> {
         Arc::new(Grep::with_cap(caps.grep_output_cap)) as Arc<dyn Tool>,
         Arc::new(GrepMany::with_cap(caps.grep_output_cap)) as Arc<dyn Tool>,
         Arc::new(Bash::with_cap(caps.bash_output_cap)) as Arc<dyn Tool>,
-    ]));
+    ];
+    let tools = Arc::new(ToolRegistry::new(
+        builtin_tools.into_iter().chain(mcp_hub.tools()).collect(),
+    ));
     // Permission engine (§7): bypass, or the real engine from the settings block.
     let permission: Arc<dyn PermissionChecker> = if cli.dangerously_skip_permissions {
         if std::env::var("CI").as_deref() == Ok("true")
@@ -335,7 +381,8 @@ async fn run(cli: Cli) -> Result<()> {
         .collect();
 
     // Resume an existing session (--continue picks the newest; --resume takes a
-    // path). Only the TUI path persists; a headless `-p` run is ephemeral.
+    // path). Both the TUI and a headless `-p` run save their turns, so a later
+    // `-p --continue` can carry a conversation forward.
     let sessions_dir = sessions_dir()?;
     let resumed = if let Some(path) = cli.resume.clone() {
         let session = rc_session::load(&path).context("--resume: could not load session")?;
@@ -400,20 +447,25 @@ async fn run(cli: Cli) -> Result<()> {
                 .with_max_tokens(max_tokens)
                 .with_temperature(temperature)
                 .with_reasoning_effort(reasoning_effort.clone())
-                .with_completion_review(benchmark_mode)
+                .with_completion_review(completion_review)
                 .with_sandbox(sandbox))
         };
 
     // Headless one-shot: run one turn and print the answer.
     if let Some(prompt) = cli.print.filter(|p| !p.is_empty()) {
-        return run_headless(
+        let session_store =
+            headless_session_store(&session, session_path.as_deref(), &sessions_dir)?;
+        let result = run_headless(
             build_agent(&session, &api_key, &settings)?,
             session,
+            session_store,
             prompt,
             cli.benchmark_report,
             cli.benchmark_trajectory,
         )
         .await;
+        mcp_hub.shutdown().await;
+        return result;
     }
 
     // Interactive TUI (M4) with persistence (M5), in a loop so `/menu` can
@@ -425,17 +477,30 @@ async fn run(cli: Cli) -> Result<()> {
         // Kept for the reload path, which needs them after `session` has moved
         // into the TUI.
         let session_id = session.id.clone();
-        let next = run_tui(
+        let next = match run_tui(
             Arc::new(build_agent(&session, &api_key, &settings)?),
             session,
             model_name,
             sessions_dir.clone(),
             mode,
             session_path.clone(),
-            settings.mouse,
+            rc_tui::TuiOptions {
+                mouse: settings.mouse,
+                mcp_report: mcp_report.clone(),
+            },
         )
-        .await?;
-        let Some(next) = next else { return Ok(()) };
+        .await
+        {
+            Ok(next) => next,
+            Err(error) => {
+                mcp_hub.shutdown().await;
+                return Err(error);
+            }
+        };
+        let Some(next) = next else {
+            mcp_hub.shutdown().await;
+            return Ok(());
+        };
         // A reload re-enters the *same* session, so it restores that session's
         // own mode exactly as a resume does.
         let reload_settings = matches!(&next, rc_tui::Outcome::Reload);
@@ -849,9 +914,26 @@ mod session_id_tests {
 /// stdin prompter is used only on a TTY; non-interactive runs deny on Ask (fail
 /// closed). `--dangerously-skip-permissions` uses `BypassChecker`, which never
 /// asks, so the prompter is moot in bypass mode.
+/// The store a headless run saves its turns to: the resumed file when there is
+/// one, otherwise a new session file that is only created with its first turn.
+fn headless_session_store(
+    session: &Session,
+    resumed_path: Option<&Path>,
+    sessions_dir: &Path,
+) -> Result<rc_session::SessionStore> {
+    match resumed_path {
+        Some(path) => rc_session::SessionStore::open_append(path.to_path_buf()),
+        None => rc_session::SessionStore::create_lazy(
+            sessions_dir.join(format!("{}.jsonl", session.id)),
+            session,
+        ),
+    }
+}
+
 async fn run_headless(
     agent: AgentLoop,
     mut session: Session,
+    session_store: rc_session::SessionStore,
     prompt: String,
     benchmark_report: Option<PathBuf>,
     benchmark_trajectory: Option<PathBuf>,
@@ -869,7 +951,8 @@ async fn run_headless(
         benchmark_report.clone(),
         benchmark_trajectory.clone(),
         started,
-    );
+    )
+    .with_session_store(session_store);
     let cancel = CancellationToken::new();
     let pressure_cancel = cancel.clone();
     let _resource_monitor = resource_scope::ResourceMonitor::start(move |snapshot| {
@@ -971,6 +1054,58 @@ struct BenchmarkUsage {
     cached_input_tokens: Option<u64>,
     output_tokens: u64,
     total_tokens: u64,
+}
+
+/// Where a run starts in its session. A `--continue` run loads every earlier
+/// turn and its usage, but its benchmark artifacts must describe only its own
+/// work, or a multi-step benchmark counts each earlier step again.
+#[derive(Clone)]
+struct InvocationStart {
+    message_count: usize,
+    usage: rc_proto::Usage,
+    cost: rc_core::Cost,
+}
+
+impl InvocationStart {
+    fn of(session: &Session) -> Self {
+        Self {
+            message_count: session.messages.len(),
+            usage: session.total_usage.clone(),
+            cost: session.total_cost,
+        }
+    }
+
+    /// The session as this run alone produced it.
+    fn view(&self, session: &Session) -> Session {
+        let mut view = session.clone();
+        view.messages = session.messages[self.message_count.min(session.messages.len())..].to_vec();
+        let total = &session.total_usage;
+        let cached = |usage: &rc_proto::Usage| {
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .map_or(0, |details| details.cached_tokens)
+        };
+        view.total_usage = rc_proto::Usage {
+            prompt_tokens: total.prompt_tokens.saturating_sub(self.usage.prompt_tokens),
+            completion_tokens: total
+                .completion_tokens
+                .saturating_sub(self.usage.completion_tokens),
+            total_tokens: total.total_tokens.saturating_sub(self.usage.total_tokens),
+            prompt_tokens_details: total.prompt_tokens_details.as_ref().map(|_| {
+                rc_proto::wire::PromptTokensDetails {
+                    cached_tokens: cached(total).saturating_sub(cached(&self.usage)),
+                }
+            }),
+        };
+        view.total_cost = rc_core::Cost::from_micro_usd(
+            session
+                .total_cost
+                .as_micro_usd()
+                .saturating_sub(self.cost.as_micro_usd()),
+        );
+        view
+    }
 }
 
 fn build_benchmark_report(
@@ -1567,6 +1702,73 @@ mod benchmark_report_tests {
     }
 
     #[test]
+    fn resumed_run_reports_only_its_own_turns() {
+        let mut session = measured_session();
+        let start = InvocationStart::of(&session);
+        session.messages.push(user_turn("second step"));
+        let usage = rc_proto::Usage {
+            prompt_tokens: 500,
+            completion_tokens: 7,
+            total_tokens: 507,
+            prompt_tokens_details: Some(PromptTokensDetails { cached_tokens: 300 }),
+        };
+        session.total_usage.add(&usage);
+        session.total_cost.add(&Cost::from_micro_usd(11));
+        session.messages.push(Turn::Assistant {
+            text: Arc::from("second answer"),
+            reasoning: None,
+            calls: Vec::new(),
+            usage: Some(usage),
+            cost: Some(Cost::from_micro_usd(11)),
+            trace: Some(ModelTrace {
+                total_ms: 40,
+                ..ModelTrace::default()
+            }),
+        });
+
+        let view = start.view(&session);
+        let report = serde_json::to_value(build_benchmark_report(
+            &view,
+            LoopOutcome::Stop,
+            Duration::from_millis(60),
+        ))
+        .unwrap();
+        assert_eq!(report["request_count"], 1);
+        assert_eq!(report["tool_call_count"], 0);
+        assert_eq!(report["model_time_ms"], 40);
+        assert_eq!(report["usage"]["input_tokens"], 500);
+        assert_eq!(report["usage"]["cached_input_tokens"], 300);
+        assert_eq!(report["usage"]["output_tokens"], 7);
+        assert_eq!(report["usage"]["total_tokens"], 507);
+        assert_eq!(report["cost_micro_usd"], 11);
+
+        let trajectory =
+            build_benchmark_trajectory(&view, LoopOutcome::Stop, Duration::from_millis(60));
+        let messages: Vec<&str> = trajectory["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|step| step["message"].as_str())
+            .collect();
+        assert_eq!(messages, ["second step", "second answer"]);
+    }
+
+    #[test]
+    fn fresh_run_view_is_the_whole_session() {
+        let fresh = Session::new(
+            "fresh".to_string(),
+            PathBuf::from("/workspace"),
+            "subconscious/glm-5.2".to_string(),
+        );
+        let start = InvocationStart::of(&fresh);
+        let session = measured_session();
+        let view = start.view(&session);
+        assert_eq!(view.messages.len(), session.messages.len());
+        assert_eq!(view.total_usage.prompt_tokens, 120);
+        assert_eq!(view.total_cost.as_micro_usd(), 42);
+    }
+
+    #[test]
     fn report_is_published_at_requested_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/report.json");
@@ -1582,6 +1784,61 @@ mod benchmark_report_tests {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(value["outcome"], "length");
         assert_eq!(value["wall_time_ms"], 9);
+    }
+
+    fn user_turn(content: &str) -> Turn {
+        Turn::User {
+            content: content.into(),
+            ts: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn headless_run_saves_a_session_that_continue_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(
+            "fresh".into(),
+            PathBuf::from("/workspace"),
+            "subconscious/glm-5.3-marathon".into(),
+        );
+        let store = headless_session_store(&session, None, dir.path()).unwrap();
+        let sink = HeadlessSink::default().with_session_store(store);
+
+        rc_core::EventSink::on_turn(&sink, &user_turn("remember PELICAN"));
+        rc_core::EventSink::on_turn(&sink, &user_turn("second"));
+
+        let latest = rc_session::latest(dir.path()).expect("--continue finds the run");
+        assert_eq!(latest, dir.path().join("fresh.jsonl"));
+        let saved = rc_session::load(&latest).unwrap();
+        assert_eq!(saved.id, "fresh");
+        assert_eq!(saved.messages.len(), 2);
+    }
+
+    #[test]
+    fn headless_run_without_turns_leaves_no_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new("empty".into(), PathBuf::from("/w"), "m".into());
+        let store = headless_session_store(&session, None, dir.path()).unwrap();
+        drop(HeadlessSink::default().with_session_store(store));
+        assert!(rc_session::latest(dir.path()).is_none());
+        assert!(!dir.path().join("empty.jsonl").exists());
+    }
+
+    #[test]
+    fn resumed_headless_run_appends_to_the_resumed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("elsewhere").join("imported.jsonl");
+        let session = Session::new("resumed".into(), PathBuf::from("/w"), "m".into());
+        let mut first = rc_session::SessionStore::create(path.clone(), &session).unwrap();
+        first.append_turn(&user_turn("turn one")).unwrap();
+        drop(first);
+
+        let store = headless_session_store(&session, Some(&path), dir.path()).unwrap();
+        let sink = HeadlessSink::default().with_session_store(store);
+        rc_core::EventSink::on_turn(&sink, &user_turn("turn two"));
+
+        assert_eq!(rc_session::load(&path).unwrap().messages.len(), 2);
+        assert!(!dir.path().join("resumed.jsonl").exists());
     }
 
     #[test]
@@ -1710,6 +1967,43 @@ mod benchmark_report_tests {
     }
 
     #[test]
+    fn benchmark_outputs_do_not_turn_on_completion_review() {
+        let cli = Cli::try_parse_from([
+            "marathon",
+            "--print",
+            "task",
+            "--benchmark-report",
+            "report.json",
+            "--benchmark-trajectory",
+            "trajectory.json",
+        ])
+        .unwrap();
+        assert!(!cli.completion_review);
+    }
+
+    #[test]
+    fn completion_review_flag_turns_on_review() {
+        let cli =
+            Cli::try_parse_from(["marathon", "--print", "task", "--completion-review"]).unwrap();
+        assert!(cli.completion_review);
+    }
+
+    #[test]
+    fn completion_review_combines_with_benchmark_outputs() {
+        let cli = Cli::try_parse_from([
+            "marathon",
+            "--print",
+            "task",
+            "--benchmark-report",
+            "report.json",
+            "--completion-review",
+        ])
+        .unwrap();
+        assert!(cli.completion_review);
+        assert!(cli.benchmark_report.is_some());
+    }
+
+    #[test]
     fn benchmark_trajectory_requires_headless_print_mode() {
         let error = Cli::try_parse_from(["marathon", "--benchmark-trajectory", "trajectory.json"])
             .expect_err("trajectory without --print must be rejected");
@@ -1727,6 +2021,7 @@ struct HeadlessSink {
     peak_estimated_tokens: std::sync::atomic::AtomicUsize,
     peak_reported_tokens: std::sync::atomic::AtomicU64,
     checkpoint: Option<HeadlessCheckpoint>,
+    session_store: Option<std::sync::Mutex<rc_session::SessionStore>>,
     progress: Arc<HeadlessProgress>,
     _heartbeat: Option<HeadlessHeartbeat>,
 }
@@ -1765,6 +2060,7 @@ impl Default for HeadlessSink {
             peak_estimated_tokens: std::sync::atomic::AtomicUsize::new(0),
             peak_reported_tokens: std::sync::atomic::AtomicU64::new(0),
             checkpoint: None,
+            session_store: None,
             progress,
             _heartbeat: None,
         }
@@ -1801,10 +2097,17 @@ impl rc_core::model::EventSink for HeadlessSink {
     }
 
     fn on_turn(&self, turn: &Turn) {
-        let Some(checkpoint) = &self.checkpoint else {
-            return;
-        };
-        checkpoint.send(CheckpointCommand::Turn(turn.clone()));
+        if let Some(store) = &self.session_store {
+            // One short append per completed turn; a headless run has no other
+            // work for this thread to block.
+            let mut store = store.lock().unwrap_or_else(|error| error.into_inner());
+            if let Err(error) = store.append_turn(turn) {
+                eprintln!("warning: session not saved: {error:#}");
+            }
+        }
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint.send(CheckpointCommand::Turn(turn.clone()));
+        }
     }
 }
 
@@ -1829,6 +2132,11 @@ impl HeadlessSink {
             _heartbeat: heartbeat,
             ..Self::default()
         }
+    }
+
+    fn with_session_store(mut self, store: rc_session::SessionStore) -> Self {
+        self.session_store = Some(std::sync::Mutex::new(store));
+        self
     }
 
     fn finalize(&self, session: &Session, outcome: LoopOutcome) -> Result<()> {
@@ -1909,8 +2217,16 @@ impl HeadlessCheckpoint {
         // The dispatcher owns checkpoint I/O. Enqueuing a completed turn must
         // never park a Tokio runtime worker on slow artifact storage.
         let (sender, receiver) = std::sync::mpsc::channel();
+        let start = InvocationStart::of(&session);
         let thread = std::thread::spawn(move || {
-            checkpoint_worker(session, report_path, trajectory_path, started, receiver);
+            checkpoint_worker(
+                session,
+                start,
+                report_path,
+                trajectory_path,
+                started,
+                receiver,
+            );
         });
         Self {
             sender: std::sync::Mutex::new(Some(sender)),
@@ -1971,6 +2287,7 @@ impl Drop for HeadlessCheckpoint {
 
 fn checkpoint_worker(
     mut session: Session,
+    start: InvocationStart,
     report_path: Option<PathBuf>,
     trajectory_path: Option<PathBuf>,
     started: Instant,
@@ -2017,7 +2334,7 @@ fn checkpoint_worker(
                     if let Err(error) = publish_checkpoint(
                         report_path.as_deref(),
                         trajectory_path.as_deref(),
-                        &session,
+                        &start.view(&session),
                         LoopOutcome::Incomplete,
                         started.elapsed(),
                     ) {
@@ -2034,7 +2351,7 @@ fn checkpoint_worker(
                 let result = publish_checkpoint(
                     report_path.as_deref(),
                     trajectory_path.as_deref(),
-                    &session,
+                    &start.view(&session),
                     outcome,
                     started.elapsed(),
                 )
@@ -2078,7 +2395,7 @@ async fn run_tui(
     sessions_dir: PathBuf,
     initial_mode: AgentMode,
     resumed_path: Option<PathBuf>,
-    mouse: bool,
+    options: rc_tui::TuiOptions,
 ) -> Result<Option<rc_tui::Outcome>> {
     let cwd = session.cwd.clone();
     let history = session.messages.clone();
@@ -2121,7 +2438,7 @@ async fn run_tui(
         control.action(rc_rt::UserAction::Quit);
     });
     match tokio::task::spawn_blocking(move || {
-        rc_tui::run(runtime, model_name, cwd, initial_mode, history, mouse)
+        rc_tui::run(runtime, model_name, cwd, initial_mode, history, options)
     })
     .await
     {
